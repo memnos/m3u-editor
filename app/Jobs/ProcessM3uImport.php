@@ -455,6 +455,18 @@ class ProcessM3uImport implements ShouldQueue
                                     foreach (Items::fromFile($tempFp) as $item) {
                                         yield $item;
                                     }
+                                } catch (\Throwable $e) {
+                                    // Provider returned a corrupted / truncated / invalid response
+                                    // (or the request failed) for this category. Skip it and keep
+                                    // going so the rest of the import still completes. The category
+                                    // is re-fetched on the next scheduled sync.
+                                    logger()->warning('Live import: skipping category due to provider error', [
+                                        'category_id' => $categoryId,
+                                        'category_name' => $categoryName,
+                                        'error' => $e->getMessage(),
+                                    ]);
+
+                                    continue;
                                 } finally {
                                     @unlink($tempFp);
                                 }
@@ -528,6 +540,18 @@ class ProcessM3uImport implements ShouldQueue
                                     foreach (Items::fromFile($tempFp) as $item) {
                                         yield $item;
                                     }
+                                } catch (\Throwable $e) {
+                                    // Provider returned a corrupted / truncated / invalid response
+                                    // (or the request failed) for this category. Skip it and keep
+                                    // going so the rest of the import still completes. The category
+                                    // is re-fetched on the next scheduled sync.
+                                    logger()->warning('VOD import: skipping category due to provider error', [
+                                        'category_id' => $categoryId,
+                                        'category_name' => $categoryName,
+                                        'error' => $e->getMessage(),
+                                    ]);
+
+                                    continue;
                                 } finally {
                                     @unlink($tempFp);
                                 }
@@ -647,39 +671,48 @@ class ProcessM3uImport implements ShouldQueue
                     $liveEnabledByDefault
                 ) {
                     $localChannelNo = $channelNo;
-                    foreach ($liveStreams as $item) {
-                        // Increment channel number
-                        $localChannelNo++;
+                    try {
+                        foreach ($liveStreams as $item) {
+                            // Increment channel number
+                            $localChannelNo++;
 
-                        // Get the category
-                        $category = $liveCategories->firstWhere('category_id', $item->category_id ?? null);
+                            // Get the category
+                            $category = $liveCategories->firstWhere('category_id', $item->category_id ?? null);
 
-                        // Determine if the channel should be included
-                        if ($this->preprocess && ! $this->shouldIncludeChannel($category['category_name'] ?? '')) {
-                            continue;
+                            // Determine if the channel should be included
+                            if ($this->preprocess && ! $this->shouldIncludeChannel($category['category_name'] ?? '')) {
+                                continue;
+                            }
+                            $channel = [
+                                ...$channelFields,
+                                'title' => $item->name,
+                                'name' => $item->name,
+                                'url' => "$streamBaseUrl/{$item->stream_id}.$output",
+                                'logo_internal' => Str::replace(' ', '%20', $item->stream_icon ?? ''), // internal logo path
+                                'group' => $category['category_name'] ?? '',
+                                'group_internal' => $category['category_name'] ?? '',
+                                'stream_id' => $item->epg_channel_id ?? $item->stream_id, // prefer EPG id for mapping, if set
+                                'source_id' => $item->stream_id, // source ID for the channel
+                                'channel' => $item->num ?? null,
+                                'catchup' => $item->tv_archive ?? null,
+                                'shift' => $item->tv_archive_duration ?? 0,
+                                // 'tvg_shift' => $item->tvg_shift ?? null, // @TODO: check if this is on Xtream API, not seeing it as a deffinition in the API docs
+                            ];
+                            if ($autoSort) {
+                                $channel['sort'] = $localChannelNo;
+                            }
+                            if ($liveEnabledByDefault || $this->enabledGroups->contains($category['category_name'] ?? '')) {
+                                $channel['enabled'] = true;
+                            }
+                            yield $channel;
                         }
-                        $channel = [
-                            ...$channelFields,
-                            'title' => $item->name,
-                            'name' => $item->name,
-                            'url' => "$streamBaseUrl/{$item->stream_id}.$output",
-                            'logo_internal' => Str::replace(' ', '%20', $item->stream_icon ?? ''), // internal logo path
-                            'group' => $category['category_name'] ?? '',
-                            'group_internal' => $category['category_name'] ?? '',
-                            'stream_id' => $item->epg_channel_id ?? $item->stream_id, // prefer EPG id for mapping, if set
-                            'source_id' => $item->stream_id, // source ID for the channel
-                            'channel' => $item->num ?? null,
-                            'catchup' => $item->tv_archive ?? null,
-                            'shift' => $item->tv_archive_duration ?? 0,
-                            // 'tvg_shift' => $item->tvg_shift ?? null, // @TODO: check if this is on Xtream API, not seeing it as a deffinition in the API docs
-                        ];
-                        if ($autoSort) {
-                            $channel['sort'] = $localChannelNo;
-                        }
-                        if ($liveEnabledByDefault || $this->enabledGroups->contains($category['category_name'] ?? '')) {
-                            $channel['enabled'] = true;
-                        }
-                        yield $channel;
+                    } catch (\Throwable $e) {
+                        // The provider returned a corrupted / truncated Live stream file.
+                        // Keep whatever was parsed so far and stop reading the rest instead
+                        // of aborting the whole sync. Re-fetched on the next scheduled sync.
+                        logger()->warning('Live import: stopping stream parse early due to provider error (partial import kept)', [
+                            'error' => $e->getMessage(),
+                        ]);
                     }
                     $this->playlist->update(['progress' => 10]);
                 });
@@ -700,42 +733,52 @@ class ProcessM3uImport implements ShouldQueue
                     $vodEnabledByDefault
                 ) {
                     $localChannelNo = $channelNo;
-                    foreach ($vodStreams as $item) {
-                        // Increment channel number
-                        $localChannelNo++;
+                    try {
+                        foreach ($vodStreams as $item) {
+                            // Increment channel number
+                            $localChannelNo++;
 
-                        // Get the category
-                        $category = $vodCategories->firstWhere('category_id', $item->category_id ?? null);
+                            // Get the category
+                            $category = $vodCategories->firstWhere('category_id', $item->category_id ?? null);
 
-                        // Determine if the channel should be included
-                        if ($this->preprocess && ! $this->shouldIncludeVod($category['category_name'] ?? '')) {
-                            continue;
+                            // Determine if the channel should be included
+                            if ($this->preprocess && ! $this->shouldIncludeVod($category['category_name'] ?? '')) {
+                                continue;
+                            }
+                            $extension = $item->container_extension ?? 'mp4';
+                            $channel = [
+                                ...$channelFields,
+                                'title' => $item->name,
+                                'name' => $item->name,
+                                'url' => "$vodBaseUrl/{$item->stream_id}.".$extension,
+                                'logo_internal' => Str::replace(' ', '%20', $item->stream_icon ?? ''), // internal logo path
+                                'group' => $category['category_name'] ?? '',
+                                'group_internal' => $category['category_name'] ?? '',
+                                'stream_id' => $item->stream_id,
+                                'source_id' => $item->stream_id, // source ID for the channel
+                                'channel' => $item->num ?? null,
+                                'is_vod' => true, // mark as VOD
+                                'container_extension' => $extension, // store the container extension
+                                'year' => $item->year ?? null, // new field for year
+                                'rating' => $item->rating ?? null, // new field for rating
+                                'rating_5based' => $item->rating_5based ?? null, // new field for 5-based rating
+                            ];
+                            if ($autoSort) {
+                                $channel['sort'] = $localChannelNo;
+                            }
+                            if ($vodEnabledByDefault || $this->enabledGroups->contains($category['category_name'] ?? '')) {
+                                $channel['enabled'] = true;
+                            }
+                            yield $channel;
                         }
-                        $extension = $item->container_extension ?? 'mp4';
-                        $channel = [
-                            ...$channelFields,
-                            'title' => $item->name,
-                            'name' => $item->name,
-                            'url' => "$vodBaseUrl/{$item->stream_id}.".$extension,
-                            'logo_internal' => Str::replace(' ', '%20', $item->stream_icon ?? ''), // internal logo path
-                            'group' => $category['category_name'] ?? '',
-                            'group_internal' => $category['category_name'] ?? '',
-                            'stream_id' => $item->stream_id,
-                            'source_id' => $item->stream_id, // source ID for the channel
-                            'channel' => $item->num ?? null,
-                            'is_vod' => true, // mark as VOD
-                            'container_extension' => $extension, // store the container extension
-                            'year' => $item->year ?? null, // new field for year
-                            'rating' => $item->rating ?? null, // new field for rating
-                            'rating_5based' => $item->rating_5based ?? null, // new field for 5-based rating
-                        ];
-                        if ($autoSort) {
-                            $channel['sort'] = $localChannelNo;
-                        }
-                        if ($vodEnabledByDefault || $this->enabledGroups->contains($category['category_name'] ?? '')) {
-                            $channel['enabled'] = true;
-                        }
-                        yield $channel;
+                    } catch (\Throwable $e) {
+                        // The provider returned a corrupted / truncated VOD stream file.
+                        // Keep whatever was parsed so far and stop reading the rest instead
+                        // of aborting the whole sync, so series + STRM generation still run.
+                        // The full VOD list is re-fetched on the next scheduled sync.
+                        logger()->warning('VOD import: stopping stream parse early due to provider error (partial import kept)', [
+                            'error' => $e->getMessage(),
+                        ]);
                     }
                     $this->playlist->update(['vod_progress' => 10]);
                 });
